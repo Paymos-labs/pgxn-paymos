@@ -1,0 +1,18 @@
+# PGXS build and pg_regress artifacts
+regression.diffs
+regression.out
+results/
+tmp_check/
+tmp_check_iso/
+log/
+
+# Release archives
+*.zip
+*.tar.gz
+dist/
+
+# Editor / OS clutter
+.DS_Store
+Thumbs.db
+*.swp
+*~

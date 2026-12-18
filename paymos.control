@@ -1,0 +1,6 @@
+# Paymos PostgreSQL extension
+comment = 'Paymos Merchant API HMAC-SHA256 signing, webhook verification, deduplication, and canonical validators'
+default_version = '1.0.0'
+relocatable = false
+schema = paymos
+requires = 'pgcrypto'

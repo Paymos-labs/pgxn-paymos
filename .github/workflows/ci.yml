@@ -1,0 +1,148 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-matrix:
+    name: PostgreSQL ${{ matrix.pg_version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg_version: ["15", "16", "17"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install PostgreSQL ${{ matrix.pg_version }} and PGXS toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release make
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            "postgresql-${{ matrix.pg_version }}" \
+            "postgresql-contrib-${{ matrix.pg_version }}" \
+            "postgresql-server-dev-${{ matrix.pg_version }}"
+
+      - name: Start PostgreSQL ${{ matrix.pg_version }} cluster
+        env:
+          PG_VER: ${{ matrix.pg_version }}
+        run: |
+          if ! pg_lsclusters -h | awk -v v="${PG_VER}" '$1==v && $2=="main" {found=1} END {exit !found}'; then
+            sudo pg_createcluster "${PG_VER}" main --start
+          else
+            sudo pg_ctlcluster "${PG_VER}" main start
+          fi
+          PG_PORT=$(pg_lsclusters -h | awk -v v="${PG_VER}" '$1==v && $2=="main" {print $3}')
+          test -n "${PG_PORT}"
+          echo "PGPORT=${PG_PORT}" >> "$GITHUB_ENV"
+          echo "PGCLUSTER=${PG_VER}/main" >> "$GITHUB_ENV"
+          echo "/usr/lib/postgresql/${PG_VER}/bin" >> "$GITHUB_PATH"
+          sudo -u postgres psql -p "${PG_PORT}" -v ON_ERROR_STOP=1 -c "ALTER USER postgres WITH SUPERUSER;"
+          sudo -u postgres createuser -p "${PG_PORT}" -s "$USER"
+
+      - name: Verify target PostgreSQL ${{ matrix.pg_version }} cluster version
+        env:
+          PG_VER: ${{ matrix.pg_version }}
+        run: |
+          SERVER_NUM=$(psql -d postgres -tAc "SHOW server_version_num;")
+          MAJOR=$((SERVER_NUM / 10000))
+          echo "Verified PostgreSQL major=${MAJOR} (server_version_num=${SERVER_NUM}, port=${PGPORT}, cluster=${PGCLUSTER})"
+          test "${MAJOR}" = "${PG_VER}"
+
+      - name: Install paymos extension via PGXS
+        run: |
+          sudo make PG_CONFIG="/usr/lib/postgresql/${{ matrix.pg_version }}/bin/pg_config" install
+
+      - name: Smoke test CREATE EXTENSION pgcrypto + paymos
+        run: |
+          createdb -p "${PGPORT}" paymos_smoke
+          psql -p "${PGPORT}" -d paymos_smoke -v ON_ERROR_STOP=1 -c "CREATE EXTENSION pgcrypto; CREATE EXTENSION paymos;"
+          psql -p "${PGPORT}" -d paymos_smoke -v ON_ERROR_STOP=1 -c "\dx paymos"
+
+      - name: Run pg_regress regression suite
+        run: |
+          make PG_CONFIG="/usr/lib/postgresql/${{ matrix.pg_version }}/bin/pg_config" installcheck
+
+      - name: Run 20/20 conformance and schema-isolation test suite
+        run: |
+          createdb -p "${PGPORT}" paymos_conformance
+          psql -p "${PGPORT}" -d paymos_conformance -v ON_ERROR_STOP=1 -f tests/run_conformance.sql
+
+  pgxn-package-check:
+    name: Validate META.json & PGXN Zip Archive
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate META.json and PGXN distribution zip layout
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, subprocess, zipfile
+
+          root = pathlib.Path(".")
+          meta = json.loads((root / "META.json").read_text(encoding="utf-8"))
+
+          assert meta["name"] == "paymos"
+          assert meta["version"] == "1.0.0"
+          assert meta["license"] == "mit"
+          assert meta["maintainer"] == ["Paymos Labs <support@paymos.io>"]
+          assert meta["meta-spec"]["version"] == "1.0.0"
+          assert meta["meta-spec"]["url"] == "https://pgxn.org/meta/spec.txt"
+          assert meta["provides"]["paymos"]["file"] == "sql/paymos--1.0.0.sql"
+          assert meta["provides"]["paymos"]["docfile"] == "doc/paymos.md"
+          assert meta["prereqs"]["runtime"]["requires"]["pgcrypto"] == 0
+          assert meta["resources"]["homepage"] == "https://paymos.io/docs/webhooks/verify"
+          assert meta["resources"]["bugtracker"]["web"] == "https://github.com/Paymos-labs/pgxn-paymos/issues"
+          assert meta["resources"]["repository"]["web"] == "https://github.com/Paymos-labs/pgxn-paymos"
+          assert meta["resources"]["repository"]["type"] == "git"
+          assert 1 <= len(meta["tags"]) <= 10
+
+          for rel in [
+              meta["provides"]["paymos"]["file"],
+              meta["provides"]["paymos"]["docfile"],
+              "paymos.control",
+              "Makefile",
+              "LICENSE",
+              "README.md",
+              "sql/paymos.sql",
+              "expected/paymos.out",
+          ]:
+              assert (root / rel).is_file(), f"Missing required file: {rel}"
+
+          prefix = f"{meta['name']}-{meta['version']}"
+          archive = root / f"{prefix}.zip"
+          subprocess.run(
+              ["git", "archive", "--format=zip", f"--prefix={prefix}/", "-o", str(archive), "HEAD"],
+              check=True,
+          )
+          with zipfile.ZipFile(archive) as zf:
+              names = set(zf.namelist())
+              for req in [
+                  f"{prefix}/META.json",
+                  f"{prefix}/paymos.control",
+                  f"{prefix}/Makefile",
+                  f"{prefix}/sql/paymos--1.0.0.sql",
+                  f"{prefix}/sql/paymos.sql",
+                  f"{prefix}/expected/paymos.out",
+                  f"{prefix}/doc/paymos.md",
+                  f"{prefix}/README.md",
+                  f"{prefix}/LICENSE",
+              ]:
+                  assert req in names, f"Archive missing {req}"
+          archive.unlink()
+          print("META.json and PGXN zip layout verified successfully.")
+          PY
